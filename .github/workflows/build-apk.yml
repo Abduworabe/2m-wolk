@@ -1,0 +1,128 @@
+name: Build & Release Both Offline Android APKs
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apks-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apks:
+    name: Build ${{ matrix.apk_name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app_dir: arbaun-al-makkiyyah
+            apk_name: Arbaun-Al-Makkiyyah-Abu-Zekeriya-Welqitiy-v1.0.0.apk
+            artifact_name: apk-arbaun-al-makkiyyah
+          - app_dir: al-wajibat
+            apk_name: Al-Wajibat-Abu-Zekeriya-Welqitiy-v1.0.0.apk
+            artifact_name: apk-al-wajibat
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: ${{ matrix.app_dir }}/package-lock.json
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDKMANAGER=$(command -v sdkmanager || echo "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager")
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          fi
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies
+        working-directory: ${{ matrix.app_dir }}
+        run: npm ci
+
+      - name: Verify ESLint passes
+        working-directory: ${{ matrix.app_dir }}
+        run: ./node_modules/.bin/eslint .
+
+      - name: Run Expo Android Prebuild
+        working-directory: ${{ matrix.app_dir }}
+        run: CI=1 npx expo prebuild --platform android --non-interactive
+
+      - name: Configure Gradle memory and mobile architectures
+        working-directory: ${{ matrix.app_dir }}/android
+        run: |
+          if grep -q "^org.gradle.jvmargs=" gradle.properties; then
+            sed -i 's/^org\.gradle\.jvmargs=.*/org.gradle.jvmargs=-Xmx3072m -XX:MaxMetaspaceSize=768m/' gradle.properties
+          else
+            echo 'org.gradle.jvmargs=-Xmx3072m -XX:MaxMetaspaceSize=768m' >> gradle.properties
+          fi
+          if grep -q "^reactNativeArchitectures=" gradle.properties; then
+            sed -i 's/^reactNativeArchitectures=.*/reactNativeArchitectures=armeabi-v7a,arm64-v8a/' gradle.properties
+          else
+            echo 'reactNativeArchitectures=armeabi-v7a,arm64-v8a' >> gradle.properties
+          fi
+
+      - name: Build release APK
+        working-directory: ${{ matrix.app_dir }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --max-workers=2
+
+      - name: Stage release APK artifact
+        run: |
+          mkdir -p staged_apks
+          cp "${{ matrix.app_dir }}/android/app/build/outputs/apk/release/app-release.apk" "staged_apks/${{ matrix.apk_name }}"
+          ls -lh "staged_apks/${{ matrix.apk_name }}"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: staged_apks/${{ matrix.apk_name }}
+          retention-days: 90
+
+  publish-release:
+    name: Publish Both APKs to GitHub Release
+    needs: build-apks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all APK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_apks
+          merge-multiple: true
+
+      - name: List staged APKs
+        run: ls -lh release_apks/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: Abu Zekeriya Al-Welqitiy — Both Offline APKs (v1.0.0)
+          body: |
+            Two standalone 100% offline Android APK apps taught by **Ustaz Abu Zekeriya Muhammed Al-Welqitiy**:
+            1. **Arbaun-Al-Makkiyyah-Abu-Zekeriya-Welqitiy-v1.0.0.apk** — *Al-Arba'un Al-Makkiyyah* (11 audio lessons + 40-page Kitab PDF)
+            2. **Al-Wajibat-Abu-Zekeriya-Welqitiy-v1.0.0.apk** — *Al-Wajibat Al-Mutahattimat* (10 audio lessons + 33-page Kitab PDF)
+          files: release_apks/*.apk
